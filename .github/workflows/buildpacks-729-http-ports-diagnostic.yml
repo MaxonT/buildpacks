@@ -1,0 +1,66 @@
+name: Buildpacks 729 HTTP ports diagnostic
+on:
+  push:
+    branches:
+      - 'tmp/ci-*'
+permissions:
+  contents: read
+jobs:
+  dotnet-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install repository test tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/test-tools"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/test-tools/bazel" https://github.com/bazelbuild/bazel/releases/download/7.4.1/bazel-7.4.1-linux-x86_64
+          cd "$RUNNER_TEMP/test-tools"
+          echo "c97f02133adce63f0c28678ac1f21d65fa8255c80429b588aeeba8a1fac6202b  bazel" | sha256sum --check
+          curl --fail --location --retry 3 https://github.com/buildpacks/pack/releases/download/v0.40.8/pack-v0.40.8-linux.tgz | tar xz pack
+          curl --fail --location --retry 3 --output container-structure-test https://storage.googleapis.com/container-structure-test/latest/container-structure-test-linux-amd64
+          chmod +x bazel pack container-structure-test
+          docker info > /dev/null
+      - name: Compare custom HTTP_PORTS on head and without URL default
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/test-tools:$PATH"
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          app = Path('builders/testdata/dotnet/generic/simple/Program.cs')
+          s = app.read_text()
+          old = """                    webBuilder.ConfigureKestrel(serverOptions =>
+                    {
+                        int port = int.Parse(Environment.GetEnvironmentVariable("PORT"));
+                        serverOptions.ListenAnyIP(port);
+                    }).UseStartup<Startup>();"""
+          assert s.count(old) == 1
+          app.write_text(s.replace(old, '                    webBuilder.UseStartup<Startup>();'))
+          test = Path('builders/dotnet/acceptance/gcp_test.go')
+          s = test.read_text()
+          old = 'Name:              "simple dotnet app",'
+          assert s.count(old) == 1
+          test.write_text(s.replace(old, old + '\n\t\t\tRunEnv:            []string{"ASPNETCORE_HTTP_PORTS=9090"},'))
+          harness = Path('internal/acceptance/acceptance.go')
+          s = harness.read_text()
+          assert s.count('--publish=8080') == 1 and s.count('8080/tcp') == 1
+          harness.write_text(s.replace('--publish=8080', '--publish=9090').replace('8080/tcp', '9090/tcp'))
+          PYCODE
+          set +e
+          bazel test --jobs=2 --test_timeout=900 --test_output=streamed --test_filter='TestAcceptanceDotNet/simple_dotnet_app' --action_env="PATH=$PATH" --test_env="PATH=$PATH" --platforms= //builders/dotnet/acceptance:8.0.415_gcp_test 2>&1 | tee "$RUNNER_TEMP/head.log"
+          head_rc=${PIPESTATUS[0]}
+          set -e
+          test "$head_rc" -ne 0
+          grep -F 'Overriding HTTP_PORTS' "$RUNNER_TEMP/head.log"
+          grep -F 'http://0.0.0.0:8080' "$RUNNER_TEMP/head.log"
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path('cmd/dotnet/runtime/lib/lib.go')
+          s = p.read_text()
+          line = '\trtl.LaunchEnvironment.Default(urlsEnvar, defaultURLs)\n'
+          assert s.count(line) == 1
+          p.write_text(s.replace(line, ''))
+          PYCODE
+          bazel test --jobs=2 --test_timeout=900 --test_output=streamed --test_filter='TestAcceptanceDotNet/simple_dotnet_app' --action_env="PATH=$PATH" --test_env="PATH=$PATH" --platforms= //builders/dotnet/acceptance:8.0.415_gcp_test
