@@ -18,7 +18,6 @@ package buildpacktest
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io/ioutil"
@@ -286,11 +285,6 @@ func RunDetectPhaseForTest(t *testing.T, detectFn gcp.DetectFn, testName string,
 // A child process is used to avoid the test suite itself being terminated by
 // errant calls to os.Exit() in the buildpack.
 func runBuildpackPhaseForTest(t *testing.T, cfg *config) (*Result, error) {
-	testDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getting working directory: %v", err)
-	}
-
 	if bp := os.Getenv(runTestAsHelperProcessEnv); bp != "" {
 		runBuildpackPhaseMain(t, cfg)
 	} else {
@@ -298,12 +292,9 @@ func runBuildpackPhaseForTest(t *testing.T, cfg *config) (*Result, error) {
 		// by executing the current tests again in a separate process and adding
 		// the env var that signals the buildpack phase should be run (args[0]
 		// is the current running binary).
-		testBinary := filepath.Join(testDir, os.Args[0])
-		// Allows Unit Tests to work with Debug mode,
-		// which has a different directory structure (ideally neither of these would be hardcoded)
-		if _, err := os.Stat(testBinary); errors.Is(err, os.ErrNotExist) {
-			testCommand := filepath.Base(os.Args[0])
-			testBinary = filepath.Join(testDir, "../..", testCommand)
+		testBinary, err := os.Executable()
+		if err != nil {
+			t.Fatalf("finding test executable: %v", err)
 		}
 		args := []string{fmt.Sprintf("-test.run=Test%s/^%s$", cfg.buildpackPhase, strings.ReplaceAll(cfg.testName, " ", "_"))}
 		// Forward the `buildpacktest` flags to the child process.
@@ -324,7 +315,7 @@ func runBuildpackPhaseForTest(t *testing.T, cfg *config) (*Result, error) {
 		}
 		result := &Result{
 			// Almost all buildpack output is relogged to Stderr
-			Output:   string(output),
+			Output:   fmt.Sprintf("%s\nchild error: %v", output, err),
 			ExitCode: exitCode,
 		}
 
